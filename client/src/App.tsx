@@ -2,17 +2,19 @@ import { useEffect } from "react";
 import { NavLink, Route, Routes, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { LayoutDashboard, Settings2, History as HistoryIcon, User } from "lucide-react";
+import { LayoutDashboard, Settings2, History as HistoryIcon, Star, User } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useWhoami } from "@/api/queries";
 import { Brand } from "@/components/brand";
 import { ModeToggle } from "@/components/mode-toggle";
 import DashboardPage from "@/pages/DashboardPage";
+import ShowsPage from "@/pages/ShowsPage";
 import SettingsPage from "@/pages/SettingsPage";
 import HistoryPage from "@/pages/HistoryPage";
 
 const navItems = [
     { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+    { to: "/shows", label: "Shows", icon: Star, end: false },
     { to: "/settings", label: "Settings", icon: Settings2, end: false },
     { to: "/history", label: "History", icon: HistoryIcon, end: false }
 ];
@@ -91,6 +93,7 @@ const App = () => {
             <main className="px-6 py-8 lg:px-10">
                 <Routes>
                     <Route path="/" element={<DashboardPage />} />
+                    <Route path="/shows" element={<ShowsPage />} />
                     <Route path="/settings" element={<SettingsPage />} />
                     <Route path="/history" element={<HistoryPage />} />
                 </Routes>

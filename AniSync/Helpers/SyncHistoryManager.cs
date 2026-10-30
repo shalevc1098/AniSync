@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Shoko.Abstractions.Metadata.Services;
 using AniSync.Models;
 using AniSync.Models.Mal;
 
@@ -52,6 +53,59 @@ namespace AniSync.Helpers
             }
         }
 
+
+        /// <summary>
+        /// Rewrites stored image URLs that use a retired Shoko image scheme onto the current
+        /// GUID route, in one pass, the way Shoko's own database migration does: build the old to
+        /// new mapping, apply it to every reference, then persist once. Safe to run on every
+        /// startup -- URLs already on the current scheme, and any that cannot be mapped, are left
+        /// alone. The file it replaces is kept alongside it.
+        /// </summary>
+        public async Task MigrateImageUrlsAsync(IImageManager imageManager)
+        {
+            await _fileLock.WaitAsync();
+            try
+            {
+                var migrated = new Dictionary<string, string?>();
+                var rewritten = 0;
+                foreach (var entry in _userHistories.Values.SelectMany(user => user.History))
+                {
+                    if (string.IsNullOrWhiteSpace(entry.AnimeImage))
+                        continue;
+
+                    if (!migrated.TryGetValue(entry.AnimeImage, out var replacement))
+                        migrated[entry.AnimeImage] = replacement = ImageUrlHelper.Migrate(entry.AnimeImage, imageManager);
+
+                    if (replacement is null || replacement == entry.AnimeImage)
+                        continue;
+
+                    entry.AnimeImage = replacement;
+                    rewritten++;
+                }
+
+                if (rewritten == 0)
+                    return;
+
+                var unmapped = migrated.Count(pair => pair.Value == pair.Key);
+                _logger.LogInformation(
+                    "Migrating {Count} history image URLs onto the current image route ({Mapped} of {Distinct} distinct URLs mapped)",
+                    rewritten, migrated.Count - unmapped, migrated.Count);
+
+                var backupPath = $"{_historyFilePath}.bak-preimageuid-{DateTime.Now:yyyyMMdd-HHmmss}";
+                if (File.Exists(_historyFilePath) && !File.Exists(backupPath))
+                    File.Copy(_historyFilePath, backupPath);
+
+                await SaveHistoryAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to migrate history image URLs");
+            }
+            finally
+            {
+                _fileLock.Release();
+            }
+        }
 
         /// <summary>
         /// Add a new history entry directly (new format)

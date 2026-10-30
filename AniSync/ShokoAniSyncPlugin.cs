@@ -1,4 +1,5 @@
 using Shoko.Abstractions.Config;
+using Shoko.Abstractions.Core.Services;
 using Shoko.Abstractions.Metadata;
 using Shoko.Abstractions.Metadata.Enums;
 using Shoko.Abstractions.Metadata.Services;
@@ -14,6 +15,8 @@ using AniSync.Api;
 using Microsoft.Extensions.Caching.Memory;
 using AniSync.Interfaces;
 using AniSync.Helpers;
+using AniSync.Jobs;
+using Shoko.QueueProcessor.Abstractions;
 using AniSync.Models.Mal;
 using AniSync.Models;
 using System.Globalization;
@@ -28,6 +31,10 @@ namespace AniSync
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly IMemoryCache _memoryCache;
         private readonly IMetadataService _metadataService;
+        private readonly IImageManager _imageManager;
+        private readonly ISystemService _systemService;
+        private readonly IUserService _userService;
+        private readonly IQueueScheduler _scheduler;
         private readonly ILoggerFactory _loggerFactory;
         private readonly ILogger<ShokoAniSyncPlugin> _logger;
         private readonly IUserDataService _userDataService;
@@ -35,13 +42,17 @@ namespace AniSync
         private readonly ConfigurationProvider<Config> _configProvider;
         public static SyncHistoryManager SyncHistory { get; private set; } = null!;
 
-        public ShokoAniSyncPlugin(IApplicationPaths applicationPaths, IHttpClientFactory httpClientFactory, ILoggerFactory loggerFactory, IMemoryCache memoryCache, IMetadataService metadataService, IUserDataService userDataService, ConfigurationProvider<Config> configProvider)
+        public ShokoAniSyncPlugin(IApplicationPaths applicationPaths, IHttpClientFactory httpClientFactory, ILoggerFactory loggerFactory, IMemoryCache memoryCache, IMetadataService metadataService, IImageManager imageManager, ISystemService systemService, IUserService userService, IQueueScheduler scheduler, IUserDataService userDataService, ConfigurationProvider<Config> configProvider)
         {
             _httpClientFactory = httpClientFactory;
             _loggerFactory = loggerFactory;
             _logger = loggerFactory.CreateLogger<ShokoAniSyncPlugin>();
             _memoryCache = memoryCache;
             _metadataService = metadataService;
+            _imageManager = imageManager;
+            _systemService = systemService;
+            _userService = userService;
+            _scheduler = scheduler;
             _userDataService = userDataService;
             _applicationPaths = applicationPaths;
             _configProvider = configProvider;
@@ -52,18 +63,27 @@ namespace AniSync
         /// <summary>
         /// Gets episode thumbnail URL if available, falls back to MAL anime image
         /// </summary>
+        private string? SafeEpisodeThumbnailUrl(IShokoEpisode? episode, Anime? anime)
+        {
+            try
+            {
+                return GetEpisodeThumbnailUrl(episode, anime);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not resolve a thumbnail for {Title}, continuing without one", anime?.Title ?? "Unknown");
+                return null;
+            }
+        }
+
         private string? GetEpisodeThumbnailUrl(IShokoEpisode? episode, Anime? anime)
         {
             var image = episode?.GetPreferredImageForType(ImageEntityType.Backdrop)
-                ?? episode?.GetImages(imageType: ImageEntityType.Backdrop)?.FirstOrDefault()
+                ?? episode?.GetImages(new() { ImageType = ImageEntityType.Backdrop })?.FirstOrDefault()
                 ?? episode?.Series?.GetPreferredImageForType(ImageEntityType.Primary)
-                ?? episode?.Series?.GetImages(imageType: ImageEntityType.Primary)?.FirstOrDefault();
-            if (image == null)
-                return null;
+                ?? episode?.Series?.GetImages(new() { ImageType = ImageEntityType.Primary })?.FirstOrDefault();
 
-#pragma warning disable CS0618
-            return $"/api/v3/Image/{image.Source}/{image.Type}/{image.LocalID}";
-#pragma warning restore CS0618
+            return image == null ? null : ImageUrlHelper.ForImage(image);
         }
 
         private static DateTime? GetSeriesAirDate(ISeries? series)
@@ -292,28 +312,13 @@ namespace AniSync
                     return;
                 }
 
-                var eventId = Guid.NewGuid().ToString();
-
-                var anidbId = maxEpisode.Series?.AnidbAnimeID ?? 0;
-                var offlineKey = $"offlinedb_{anidbId}";
-                if (!_memoryCache.TryGetValue(offlineKey, out AnimeOfflineDatabaseHelpers.OfflineDatabaseResponse? offlineDbIds))
+                await _scheduler.Enqueue<SyncEpisodeJob>(job =>
                 {
-                    offlineDbIds = await AnimeOfflineDatabaseHelpers.GetProviderIdsFromMetadataProvider(
-                        _httpClientFactory.CreateClient(), anidbId, AnimeOfflineDatabaseHelpers.Source.Anidb);
-                    _memoryCache.Set(offlineKey, offlineDbIds, TimeSpan.FromHours(1));
-                }
-
-                foreach (var syncProvider in providers)
-                {
-                    try
-                    {
-                        await SyncEpisodeToProviderAsync(syncProvider, shokoUser, maxEpisode, isWatched, shokoEpisodeNumber, playbackCount, eventId, offlineDbIds);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Sync to {Provider} failed for user {User}", syncProvider, shokoUser.Username);
-                    }
-                }
+                    job.Username = shokoUser.Username!;
+                    job.SeriesId = e.UserData.SeriesID;
+                    job.SeriesTitle = maxEpisode.Series?.Title ?? string.Empty;
+                    job.UnwatchedEpisodeNumber = isWatched ? 0 : shokoEpisodeNumber;
+                });
             }
             catch (Exception ex)
             {
@@ -549,7 +554,7 @@ namespace AniSync
                                         true,
                                         statusToUse,
                                         provider.ToString(),
-                                        GetEpisodeThumbnailUrl(maxEpisode, anime),
+                                        SafeEpisodeThumbnailUrl(maxEpisode, anime),
                                         userAuth?.Username ?? "Unknown User",
                                         eventId: eventId
                                     );
@@ -612,7 +617,7 @@ namespace AniSync
                                         true,
                                         newStatus,
                                         provider.ToString(),
-                                        GetEpisodeThumbnailUrl(maxEpisode, anime),
+                                        SafeEpisodeThumbnailUrl(maxEpisode, anime),
                                         userAuth?.Username ?? "Unknown User",
                                         eventId: eventId
                                     );
@@ -643,9 +648,11 @@ namespace AniSync
                 var shokoUser = e.User;
                 var series = e.Series;
                 if (shokoUser == null || series == null) return;
-                if (!e.UserData.HasUserRating) return;
 
-                int score = RatingHelpers.NormalizeRating((double)e.UserData.UserRating);
+                // No rating means the user cleared it -> propagate 0, which clears the score on providers.
+                int score = e.UserData.HasUserRating
+                    ? RatingHelpers.NormalizeRating((double)e.UserData.UserRating)
+                    : 0;
                 _logger.LogInformation("Series rating event: {Title} = {Score}/10 for user {User}",
                     series.Title ?? "Unknown", score, shokoUser.Username);
 
@@ -657,27 +664,12 @@ namespace AniSync
                     return;
                 }
 
-                var anidbId = series.AnidbAnimeID;
-                var offlineKey = $"offlinedb_{anidbId}";
-                if (!_memoryCache.TryGetValue(offlineKey, out AnimeOfflineDatabaseHelpers.OfflineDatabaseResponse? offlineDbIds))
+                await _scheduler.Enqueue<SyncRatingJob>(job =>
                 {
-                    offlineDbIds = await AnimeOfflineDatabaseHelpers.GetProviderIdsFromMetadataProvider(
-                        _httpClientFactory.CreateClient(), anidbId, AnimeOfflineDatabaseHelpers.Source.Anidb);
-                    _memoryCache.Set(offlineKey, offlineDbIds, TimeSpan.FromHours(1));
-                }
-
-                var eventId = Guid.NewGuid().ToString();
-                foreach (var syncProvider in providers)
-                {
-                    try
-                    {
-                        await SyncRatingToProviderAsync(syncProvider, shokoUser, series, score, offlineDbIds, eventId);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Rating sync to {Provider} failed for user {User}", syncProvider, shokoUser.Username);
-                    }
-                }
+                    job.Username = shokoUser.Username!;
+                    job.SeriesId = e.UserData.SeriesID;
+                    job.SeriesTitle = series.Title ?? string.Empty;
+                });
             }
             catch (Exception ex)
             {
@@ -726,8 +718,8 @@ namespace AniSync
             var resp = await apiCallHelpers.UpdateAnime(anime.Id, currentProgress, currentStatus, score: score, shokoUsername: shokoUser.Username);
             if (resp != null)
             {
+                // History is a watch log only - ratings are intentionally not recorded there.
                 _logger.LogInformation("Synced rating {Score}/10 for {Title} to {Provider}", score, series.Title ?? "Unknown", provider);
-                await SyncHistory.LogSyncAsync(shokoUser.Username!, anime.Id, anime.Title ?? series.Title ?? "Unknown", 0, "Rated", true, resp.Status, provider.ToString(), null, userAuth.Username, eventId);
             }
             else
             {
@@ -735,18 +727,156 @@ namespace AniSync
             }
         }
 
-        Task IHostedService.StartAsync(CancellationToken cancellationToken)
+        async Task IHostedService.StartAsync(CancellationToken cancellationToken)
         {
             _userDataService.EpisodeUserDataSaved += OnEpisodeWatchedAsync;
             _userDataService.SeriesUserDataSaved += OnSeriesUserDataSavedAsync;
+
+            // Rewriting stored image URLs reads the image repositories, which are not up yet while
+            // hosted services are starting, so wait for the server to report itself ready.
+            if (_systemService.IsStarted)
+                await SyncHistory.MigrateImageUrlsAsync(_imageManager);
+            else
+                _systemService.Started += OnServerStartedAsync;
+
             _logger.LogInformation("AniSync plugin started - listening for episode watch and series rating events");
-            return Task.CompletedTask;
+        }
+
+        public async Task SyncSeriesEpisodesAsync(string username, int seriesId, int unwatchedEpisodeNumber)
+        {
+            var context = ResolveSyncContext(username, seriesId);
+            if (context is not { } ctx)
+                return;
+
+            var offlineDbIds = await GetOfflineDatabaseIdsAsync(ctx.Series.AnidbAnimeID);
+            var eventId = Guid.NewGuid().ToString();
+
+            for (var pass = 0; pass < MaxSyncPasses; pass++)
+            {
+                var target = ResolveEpisodeTarget(ctx.User, ctx.Series, seriesId, unwatchedEpisodeNumber);
+                if (target is not { } state)
+                    return;
+
+                foreach (var syncProvider in ctx.Providers)
+                {
+                    try
+                    {
+                        await SyncEpisodeToProviderAsync(syncProvider, ctx.User, state.Episode, state.IsWatched, state.EpisodeNumber, state.PlaybackCount, eventId, offlineDbIds);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Sync to {Provider} failed for user {User}: {Reason}", syncProvider, username, ex.Message);
+                    }
+                }
+
+                var latest = ResolveEpisodeTarget(ctx.User, ctx.Series, seriesId, unwatchedEpisodeNumber);
+                if (latest is not { } after || (after.EpisodeNumber == state.EpisodeNumber && after.PlaybackCount == state.PlaybackCount && after.IsWatched == state.IsWatched))
+                    return;
+
+                _logger.LogInformation("Watch state for {Title} advanced to episode {Episode} while syncing, running another pass", ctx.Series.Title ?? "Unknown", after.EpisodeNumber);
+            }
+        }
+
+        public async Task SyncSeriesRatingAsync(string username, int seriesId)
+        {
+            var context = ResolveSyncContext(username, seriesId);
+            if (context is not { } ctx)
+                return;
+
+            var userData = _userDataService.GetSeriesUserData(ctx.Series, ctx.User);
+            var score = userData is { HasUserRating: true }
+                ? RatingHelpers.NormalizeRating((double)userData.UserRating)
+                : 0;
+
+            var offlineDbIds = await GetOfflineDatabaseIdsAsync(ctx.Series.AnidbAnimeID);
+            var eventId = Guid.NewGuid().ToString();
+
+            foreach (var syncProvider in ctx.Providers)
+            {
+                try
+                {
+                    await SyncRatingToProviderAsync(syncProvider, ctx.User, ctx.Series, score, offlineDbIds, eventId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Rating sync to {Provider} failed for user {User}: {Reason}", syncProvider, username, ex.Message);
+                }
+            }
+        }
+
+        private const int MaxSyncPasses = 5;
+
+        private (IUser User, IShokoSeries Series, IReadOnlyList<ApiName> Providers)? ResolveSyncContext(string username, int seriesId)
+        {
+            var user = _userService.GetUserByUsername(username);
+            if (user == null)
+            {
+                _logger.LogWarning("Shoko user {Username} no longer exists, dropping sync", username);
+                return null;
+            }
+
+            var series = _metadataService.GetShokoSeriesByID(seriesId);
+            if (series == null)
+            {
+                _logger.LogWarning("Shoko series {SeriesId} no longer exists, dropping sync", seriesId);
+                return null;
+            }
+
+            var providers = _configProvider.Load().GetConnectedProviders(username);
+            if (providers.Count == 0)
+            {
+                _logger.LogWarning("No provider account configured for Shoko user {Username}, dropping sync", username);
+                return null;
+            }
+
+            return (user, series, providers);
+        }
+
+        private (IShokoEpisode Episode, bool IsWatched, int EpisodeNumber, int PlaybackCount)? ResolveEpisodeTarget(IUser user, IShokoSeries series, int seriesId, int unwatchedEpisodeNumber)
+        {
+            if (unwatchedEpisodeNumber > 0)
+            {
+                var unwatched = series.Episodes?.FirstOrDefault(episode => episode.EpisodeNumber == unwatchedEpisodeNumber);
+                return unwatched == null ? null : (unwatched, false, unwatchedEpisodeNumber, 0);
+            }
+
+            var furthest = _userDataService.GetEpisodeUserDataForUser(user)
+                .Where(data => data.SeriesID == seriesId && data.LastPlayedAt.HasValue && data.Episode != null)
+                .OrderByDescending(data => data.Episode!.EpisodeNumber)
+                .FirstOrDefault();
+
+            if (furthest?.Episode == null)
+            {
+                _logger.LogDebug("No watched episodes for series {SeriesId}, nothing to sync", seriesId);
+                return null;
+            }
+
+            return (furthest.Episode, true, furthest.Episode.EpisodeNumber, furthest.PlaybackCount);
+        }
+
+        private async Task<AnimeOfflineDatabaseHelpers.OfflineDatabaseResponse?> GetOfflineDatabaseIdsAsync(int anidbId)
+        {
+            var offlineKey = $"offlinedb_{anidbId}";
+            if (_memoryCache.TryGetValue(offlineKey, out AnimeOfflineDatabaseHelpers.OfflineDatabaseResponse? cached))
+                return cached;
+
+            var offlineDbIds = await AnimeOfflineDatabaseHelpers.GetProviderIdsFromMetadataProvider(
+                _httpClientFactory.CreateClient(), anidbId, AnimeOfflineDatabaseHelpers.Source.Anidb);
+            _memoryCache.Set(offlineKey, offlineDbIds, TimeSpan.FromHours(1));
+            return offlineDbIds;
+        }
+
+        private async void OnServerStartedAsync(object? sender, EventArgs e)
+        {
+            _systemService.Started -= OnServerStartedAsync;
+            await SyncHistory.MigrateImageUrlsAsync(_imageManager);
         }
 
         Task IHostedService.StopAsync(CancellationToken cancellationToken)
         {
             _userDataService.EpisodeUserDataSaved -= OnEpisodeWatchedAsync;
             _userDataService.SeriesUserDataSaved -= OnSeriesUserDataSavedAsync;
+            _systemService.Started -= OnServerStartedAsync;
             return Task.CompletedTask;
         }
     }

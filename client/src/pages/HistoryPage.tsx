@@ -5,6 +5,7 @@ import { useAuthStore } from "@/store/auth";
 import { useNow } from "@/hooks/use-now";
 import { formatRelative } from "@/lib/format";
 import { groupHistory } from "@/lib/history";
+import { imageUrl } from "@/lib/images";
 import { ProviderBadge } from "@/components/provider-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -42,10 +43,6 @@ const HistoryPage = () => {
     const [filter, setFilter] = useState("all");
     useNow();
 
-    const thumb = (path: string | null) =>
-        path
-            ? `${path}${path.includes("?") ? "&" : "?"}apikey=${encodeURIComponent(apiKey)}`
-            : null;
 
     const rows = useMemo(() => {
         const all = data?.history ?? [];
@@ -99,7 +96,7 @@ const HistoryPage = () => {
                     <>
                         <div className="sm:hidden">
                             {rows.map((e, i) => {
-                                const src = thumb(e.anime_image);
+                                const src = imageUrl(e.anime_image, apiKey);
                                 const label = dateLabel(e.timestamp);
                                 const showHeader =
                                     i === 0 || label !== dateLabel(rows[i - 1].timestamp);
@@ -124,7 +121,7 @@ const HistoryPage = () => {
                                             <div className="min-w-0 flex-1">
                                                 <p className="truncate text-sm font-medium">
                                                     {e.anime_title ?? "Unknown"}
-                                                    {e.episode_number != null && (
+                                                    {e.episode_number != null && e.episode_number > 0 && (
                                                         <span className="font-normal text-muted-foreground">
                                                             {" "}
                                                             (ep {e.episode_number})
@@ -168,7 +165,7 @@ const HistoryPage = () => {
                                 </TableHeader>
                                 <TableBody>
                                     {rows.map((e, i) => {
-                                        const src = thumb(e.anime_image);
+                                        const src = imageUrl(e.anime_image, apiKey);
                                         const label = dateLabel(e.timestamp);
                                         const showHeader =
                                             i === 0 || label !== dateLabel(rows[i - 1].timestamp);
@@ -199,7 +196,7 @@ const HistoryPage = () => {
                                                     </TableCell>
                                                     <TableCell className="font-medium">
                                                         {e.anime_title ?? "Unknown"}
-                                                        {e.episode_number != null && (
+                                                        {e.episode_number != null && e.episode_number > 0 && (
                                                             <span className="font-normal text-muted-foreground">
                                                                 {" "}
                                                                 (ep {e.episode_number})

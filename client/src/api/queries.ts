@@ -1,14 +1,23 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+    keepPreviousData,
+    useInfiniteQuery,
+    useMutation,
+    useQuery,
+    useQueryClient,
+    type InfiniteData
+} from "@tanstack/react-query";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import {
     DashboardSchema,
     GlobalSettingsSchema,
     HistorySchema,
+    ShowsResponseSchema,
     UserSettingsSchema,
     WhoamiSchema,
     type GlobalSettings,
-    type Settings
+    type Settings,
+    type ShowsResponse
 } from "@/lib/schemas";
 
 export const useWhoami = () =>
@@ -99,6 +108,65 @@ export const useDisconnect = () => {
             qc.invalidateQueries({ queryKey: ["userSettings"] });
         },
         onError: () => toast.error("Failed to disconnect")
+    });
+};
+
+export const useShows = (search: string, sort: string, order: string) =>
+    useInfiniteQuery({
+        queryKey: ["shows", search, sort, order],
+        queryFn: async ({ pageParam }) =>
+            ShowsResponseSchema.parse(
+                (
+                    await api.get("/api/series", {
+                        params: {
+                            page: pageParam,
+                            pageSize: 50,
+                            search: search || undefined,
+                            sort,
+                            order
+                        }
+                    })
+                ).data
+            ),
+        initialPageParam: 1,
+        getNextPageParam: (last) =>
+            last.page * last.pageSize < last.total ? last.page + 1 : undefined
+    });
+
+export const useRateShow = () => {
+    const qc = useQueryClient();
+    return useMutation({
+        mutationFn: async ({ seriesId, rating }: { seriesId: number; rating: number }) => {
+            const { data } = await api.post(`/api/series/${seriesId}/rate`, { Rating: rating });
+            return data as { success: boolean; rating: number };
+        },
+        // Optimistically reflect the new rating across every loaded "shows" page so the
+        // stars stick instantly; the actual provider sync happens async via Shoko's event.
+        onMutate: async ({ seriesId, rating }) => {
+            await qc.cancelQueries({ queryKey: ["shows"] });
+            const snapshots = qc.getQueriesData<InfiniteData<ShowsResponse>>({
+                queryKey: ["shows"]
+            });
+            qc.setQueriesData<InfiniteData<ShowsResponse>>({ queryKey: ["shows"] }, (old) =>
+                old
+                    ? {
+                          ...old,
+                          pages: old.pages.map((pg) => ({
+                              ...pg,
+                              series: pg.series.map((s) =>
+                                  s.seriesId === seriesId ? { ...s, rating } : s
+                              )
+                          }))
+                      }
+                    : old
+            );
+            return { snapshots };
+        },
+        onError: (_err, _vars, ctx) => {
+            ctx?.snapshots?.forEach(([key, data]) => qc.setQueryData(key, data));
+            toast.error("Failed to save rating");
+        },
+        onSuccess: () => toast.success("Rating saved, syncing to your providers")
     });
 };
 

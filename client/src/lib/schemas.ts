@@ -83,6 +83,21 @@ export const HistorySchema = z.object({
     last_sync: z.string().nullable()
 });
 
+export const ShowSchema = z.object({
+    seriesId: z.number(),
+    title: z.string(),
+    poster: z.string().nullable(),
+    rating: z.number()
+});
+
+export const ShowsResponseSchema = z.object({
+    total: z.number(),
+    page: z.number(),
+    pageSize: z.number(),
+    providers: ProvidersSchema,
+    series: z.array(ShowSchema)
+});
+
 export type ProviderStatus = z.infer<typeof ProviderStatusSchema>;
 export type Providers = z.infer<typeof ProvidersSchema>;
 export type Dashboard = z.infer<typeof DashboardSchema>;
@@ -92,3 +107,5 @@ export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
 export type Whoami = z.infer<typeof WhoamiSchema>;
 export type HistoryEntry = z.infer<typeof HistoryEntrySchema>;
 export type History = z.infer<typeof HistorySchema>;
+export type Show = z.infer<typeof ShowSchema>;
+export type ShowsResponse = z.infer<typeof ShowsResponseSchema>;

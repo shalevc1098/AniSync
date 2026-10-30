@@ -13,9 +13,11 @@ import { useDashboard, useHistory } from "@/api/queries";
 import { useAuthStore } from "@/store/auth";
 import { useNow } from "@/hooks/use-now";
 import { groupHistory } from "@/lib/history";
+import { imageUrl } from "@/lib/images";
 import type { ProviderStatus } from "@/lib/schemas";
 import { formatLastSync, formatRelative } from "@/lib/format";
 import { ProviderCard } from "@/components/provider-card";
+import { ProviderStatusChip } from "@/components/provider-status-chip";
 import { ProviderBadge } from "@/components/provider-badge";
 import { StatCard } from "@/components/stat-card";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -25,10 +27,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 const RecentActivity = () => {
     const { data, isLoading, isError } = useHistory(20);
     const apiKey = useAuthStore((s) => s.apiKey);
-    const thumb = (path: string | null) =>
-        path
-            ? `${path}${path.includes("?") ? "&" : "?"}apikey=${encodeURIComponent(apiKey)}`
-            : null;
     const groups = data ? groupHistory(data.history).slice(0, 6) : [];
 
     return (
@@ -50,7 +48,7 @@ const RecentActivity = () => {
                     </div>
                 )}
                 {groups.map((e, i) => {
-                    const src = thumb(e.anime_image);
+                    const src = imageUrl(e.anime_image, apiKey);
                     return (
                         <div
                             key={`${e.timestamp}-${e.anime_title}-${i}`}
@@ -69,7 +67,7 @@ const RecentActivity = () => {
                             <div className="min-w-0 flex-1">
                                 <p className="truncate text-sm font-medium">
                                     {e.anime_title ?? "Unknown"}
-                                    {e.episode_number != null && (
+                                    {e.episode_number != null && e.episode_number > 0 && (
                                         <span className="font-normal text-muted-foreground">
                                             {" "}
                                             (ep {e.episode_number})
@@ -132,15 +130,26 @@ const DashboardPage = () => {
 
     const entries = Object.entries(data.providers) as [string, ProviderStatus][];
     const anyConfigured = entries.some(([, p]) => p.configured);
+    const connected = entries.filter(([, p]) => p.connected);
+    const needsAction = entries.filter(([, p]) => !p.connected);
 
     return (
         <div className="space-y-8">
             <section className="space-y-3">
-                <div className="grid gap-4 sm:grid-cols-2">
-                    {entries.map(([key, status]) => (
-                        <ProviderCard key={key} providerKey={key} status={status} />
-                    ))}
-                </div>
+                {connected.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                        {connected.map(([key, status]) => (
+                            <ProviderStatusChip key={key} providerKey={key} status={status} />
+                        ))}
+                    </div>
+                )}
+                {needsAction.length > 0 && (
+                    <div className="grid gap-4 sm:grid-cols-2">
+                        {needsAction.map(([key, status]) => (
+                            <ProviderCard key={key} providerKey={key} status={status} />
+                        ))}
+                    </div>
+                )}
                 {!anyConfigured && (
                     <p className="text-sm text-muted-foreground">
                         {data.isAdmin ? (

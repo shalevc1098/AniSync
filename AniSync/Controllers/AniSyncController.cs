@@ -686,6 +686,250 @@ namespace AniSync.Controllers
             }
         }
         
+        private sealed record SeriesListItem(int SeriesId, string Title, string? Poster, double Rating, DateTime Created, DateTime Updated);
+
+        /// <summary>
+        /// Per-user list of Shoko series for the rating UI. Shoko's /Series has no server-side
+        /// sort, so the whole library is loaded once (cached briefly), then filtered/sorted/paged
+        /// here. Returns seriesId, title, poster URL, and the user rating on a 0-10 scale.
+        /// Supports sort = title | rating | added, order = asc | desc.
+        /// </summary>
+        [HttpGet]
+        [Route("api/series")]
+        public async Task<IActionResult> GetSeriesApi(int page = 1, int pageSize = 50, string? search = null, string? sort = null, string? order = null)
+        {
+            var shokoUsername = GetCurrentShokoUser();
+            if (string.IsNullOrEmpty(shokoUsername))
+                return Unauthorized();
+
+            var apiKey = Request.Headers["apikey"].FirstOrDefault();
+            if (string.IsNullOrEmpty(apiKey))
+                return Unauthorized(new { error = "No API key provided" });
+
+            if (page < 1) page = 1;
+            pageSize = Math.Clamp(pageSize, 1, 100);
+
+            try
+            {
+                IEnumerable<SeriesListItem> items = await GetAllSeriesForUserAsync(shokoUsername, apiKey);
+
+                if (!string.IsNullOrWhiteSpace(search))
+                {
+                    var term = search.Trim();
+                    items = items.Where(x => x.Title.Contains(term, StringComparison.OrdinalIgnoreCase));
+                }
+
+                // "Last watched" uses Shoko's own per-series timestamp (ISeriesUserData.LastEpisodePlayedAt),
+                // read in-process for the caller. Covers all past watches, is provider-agnostic, and keys on
+                // the Shoko series id directly. Only built when that sort is requested.
+                Dictionary<int, DateTime>? lastWatched = null;
+                if (string.Equals(sort, "watched", StringComparison.OrdinalIgnoreCase))
+                {
+                    lastWatched = new Dictionary<int, DateTime>();
+                    var user = _userService?.GetUserByUsername(shokoUsername);
+                    if (user != null)
+                        foreach (var sud in _userDataService.GetSeriesUserDataForUser(user))
+                            if (sud.LastEpisodePlayedAt is { } ts)
+                                lastWatched[sud.SeriesID] = ts;
+                }
+
+                DateTime WatchedAt(SeriesListItem x) =>
+                    lastWatched != null && lastWatched.TryGetValue(x.SeriesId, out var ts)
+                        ? ts
+                        : DateTime.MinValue;
+
+                bool desc = string.Equals(order, "desc", StringComparison.OrdinalIgnoreCase);
+                items = sort?.ToLowerInvariant() switch
+                {
+                    "watched" => desc
+                        ? items.OrderByDescending(WatchedAt).ThenBy(x => x.Title, StringComparer.OrdinalIgnoreCase)
+                        : items.OrderBy(WatchedAt).ThenBy(x => x.Title, StringComparer.OrdinalIgnoreCase),
+                    "rating" => desc
+                        ? items.OrderByDescending(x => x.Rating).ThenBy(x => x.Title, StringComparer.OrdinalIgnoreCase)
+                        : items.OrderBy(x => x.Rating).ThenBy(x => x.Title, StringComparer.OrdinalIgnoreCase),
+                    "added" => desc
+                        ? items.OrderByDescending(x => x.Created)
+                        : items.OrderBy(x => x.Created),
+                    "updated" => desc
+                        ? items.OrderByDescending(x => x.Updated)
+                        : items.OrderBy(x => x.Updated),
+                    _ => desc
+                        ? items.OrderByDescending(x => x.Title, StringComparer.OrdinalIgnoreCase)
+                        : items.OrderBy(x => x.Title, StringComparer.OrdinalIgnoreCase)
+                };
+
+                var filtered = items.ToList();
+                var pageItems = filtered
+                    .Skip((page - 1) * pageSize)
+                    .Take(pageSize)
+                    .Select(x => new { seriesId = x.SeriesId, title = x.Title, poster = x.Poster, rating = x.Rating });
+
+                var config = _configProvider.Load();
+                return JsonCamel(new
+                {
+                    total = filtered.Count,
+                    page,
+                    pageSize,
+                    providers = BuildProviderStatus(config, shokoUsername),
+                    series = pageItems
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to load series list for {Username}", shokoUsername);
+                return StatusCode(500, new { error = "Failed to load series" });
+            }
+        }
+
+        /// <summary>
+        /// Loads and normalizes the caller's entire Shoko series library (paging through /Series),
+        /// cached for 60s per user so paging/sort/search changes don't refetch everything.
+        /// </summary>
+        private async Task<List<SeriesListItem>> GetAllSeriesForUserAsync(string shokoUsername, string apiKey)
+        {
+            var cacheKey = $"series_full_{shokoUsername}";
+            if (_memoryCache.TryGetValue(cacheKey, out List<SeriesListItem>? cached) && cached != null)
+                return cached;
+
+            var httpClient = _httpClientFactory.CreateClient();
+            httpClient.DefaultRequestHeaders.Add("apikey", apiKey);
+
+            var result = new List<SeriesListItem>();
+            int page = 1, total = int.MaxValue;
+            const int size = 100;
+            while ((page - 1) * size < total && page <= 200)
+            {
+                using var response = await httpClient.GetAsync($"{ShokoLocalUrl}/api/v3/Series?pageSize={size}&page={page}");
+                if (!response.IsSuccessStatusCode) break;
+
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                var root = doc.RootElement;
+                total = root.TryGetProperty("Total", out var totalEl) && totalEl.ValueKind == JsonValueKind.Number
+                    ? totalEl.GetInt32()
+                    : result.Count;
+
+                if (!root.TryGetProperty("List", out var listEl) || listEl.ValueKind != JsonValueKind.Array)
+                    break;
+
+                int countThisPage = 0;
+                foreach (var s in listEl.EnumerateArray())
+                {
+                    countThisPage++;
+                    int seriesId = 0;
+                    if (s.TryGetProperty("IDs", out var ids) && ids.TryGetProperty("ID", out var idEl) && idEl.ValueKind == JsonValueKind.Number)
+                        seriesId = idEl.GetInt32();
+                    if (seriesId <= 0) continue;
+
+                    var title = s.TryGetProperty("Name", out var nameEl) ? nameEl.GetString() ?? "Unknown" : "Unknown";
+
+                    double rating = 0;
+                    if (s.TryGetProperty("UserRating", out var ur) && ur.ValueKind == JsonValueKind.Object)
+                    {
+                        double val = ur.TryGetProperty("Value", out var vEl) && vEl.ValueKind == JsonValueKind.Number ? vEl.GetDouble() : 0;
+                        double max = ur.TryGetProperty("MaxValue", out var mEl) && mEl.ValueKind == JsonValueKind.Number ? mEl.GetDouble() : 0;
+                        rating = max > 0 ? Math.Round(val / max * 10, 1) : Math.Round(val, 1);
+                    }
+
+                    DateTime created = DateTime.MinValue;
+                    if (s.TryGetProperty("Created", out var cEl) && cEl.ValueKind == JsonValueKind.String && DateTime.TryParse(cEl.GetString(), out var cd))
+                        created = cd;
+
+                    DateTime updated = DateTime.MinValue;
+                    if (s.TryGetProperty("Updated", out var uEl) && uEl.ValueKind == JsonValueKind.String && DateTime.TryParse(uEl.GetString(), out var ud))
+                        updated = ud;
+
+                    result.Add(new SeriesListItem(seriesId, title, ExtractPosterUrl(s), rating, created, updated));
+                }
+
+                if (countThisPage == 0) break;
+                page++;
+            }
+
+            _memoryCache.Set(cacheKey, result, TimeSpan.FromSeconds(60));
+            return result;
+        }
+
+        /// <summary>Picks the preferred (else first) poster and builds a Shoko image URL the frontend can fetch.</summary>
+        private static string? ExtractPosterUrl(JsonElement series)
+        {
+            if (!series.TryGetProperty("Images", out var images) || images.ValueKind != JsonValueKind.Object)
+                return null;
+            if (!images.TryGetProperty("Posters", out var posters) || posters.ValueKind != JsonValueKind.Array)
+                return null;
+
+            JsonElement? chosen = null;
+            foreach (var p in posters.EnumerateArray())
+            {
+                // Only images Shoko has downloaded can be served back to us.
+                if (!p.TryGetProperty("Available", out var avail) || avail.ValueKind != JsonValueKind.True)
+                    continue;
+
+                chosen ??= p;
+                if (p.TryGetProperty("Preferred", out var pref) && pref.ValueKind == JsonValueKind.True)
+                {
+                    chosen = p;
+                    break;
+                }
+            }
+            if (chosen is not { } poster)
+                return null;
+
+            // Shoko 6 addresses images by a single GUID; there is no longer a source/type/ID triple.
+            var uid = poster.TryGetProperty("UID", out var uidEl) ? uidEl.GetString() : null;
+            if (string.IsNullOrEmpty(uid))
+                return null;
+            return $"/api/v3/Image/{uid}";
+        }
+
+        /// <summary>
+        /// Rates a Shoko series on behalf of the caller. Writes the vote to Shoko (0-10 scale);
+        /// Shoko then raises its user-rating event, which the plugin syncs out to every connected
+        /// provider via the existing rating-sync path. Keeps Shoko, MAL and AniList consistent.
+        /// </summary>
+        [HttpPost]
+        [Route("api/series/{seriesId:int}/rate")]
+        public async Task<IActionResult> RateSeriesApi(int seriesId, [FromBody] RateSeriesRequest? body)
+        {
+            var shokoUsername = GetCurrentShokoUser();
+            if (string.IsNullOrEmpty(shokoUsername))
+                return Unauthorized();
+
+            var apiKey = Request.Headers["apikey"].FirstOrDefault();
+            if (string.IsNullOrEmpty(apiKey))
+                return Unauthorized(new { error = "No API key provided" });
+
+            if (body == null || double.IsNaN(body.Rating) || body.Rating < 0 || body.Rating > 10)
+                return BadRequest(new { error = "Rating must be between 0 and 10" });
+
+            try
+            {
+                var httpClient = _httpClientFactory.CreateClient();
+                httpClient.DefaultRequestHeaders.Add("apikey", apiKey);
+
+                // Shoko removes a vote when Value is -1; map our 0 ("unrated") onto that.
+                var voteValue = body.Rating <= 0 ? -1 : body.Rating;
+                var payload = JsonSerializer.Serialize(new { Value = voteValue, MaxValue = 10, Type = "User" });
+                using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+                using var response = await httpClient.PostAsync($"{ShokoLocalUrl}/api/v3/Series/{seriesId}/Vote", content);
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    var err = await response.Content.ReadAsStringAsync();
+                    _logger.LogWarning("Rating vote failed for series {SeriesId}: {Status} {Error}", seriesId, response.StatusCode, err);
+                    return StatusCode((int)response.StatusCode, new { error = "Failed to submit rating" });
+                }
+
+                _memoryCache.Remove($"series_full_{shokoUsername}");
+                _logger.LogInformation("User {User} rated series {SeriesId} {Rating}/10; syncing via Shoko rating event", shokoUsername, seriesId, body.Rating);
+                return Json(new { success = true, rating = body.Rating });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to rate series {SeriesId}", seriesId);
+                return StatusCode(500, new { error = "Failed to submit rating" });
+            }
+        }
+
         [HttpGet]
         [Route("{**path}")]
         public IActionResult Spa(string? path = null)
@@ -731,5 +975,11 @@ namespace AniSync.Controllers
                 _ => "application/octet-stream"
             };
         }
+    }
+
+    /// <summary>Request body for <see cref="AniSyncController.RateSeriesApi"/>: a 0-10 rating.</summary>
+    public class RateSeriesRequest
+    {
+        public double Rating { get; set; }
     }
 }

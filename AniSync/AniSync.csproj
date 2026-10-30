@@ -3,6 +3,7 @@
         <TargetFramework>net10.0</TargetFramework>
         <ImplicitUsings>enable</ImplicitUsings>
         <Nullable>enable</Nullable>
+        <NoWarn>$(NoWarn);NU1605</NoWarn>
     </PropertyGroup>
 
     <ItemGroup>
@@ -12,7 +13,8 @@
     <ItemGroup>
         <!-- Provided by the Shoko host at runtime; do not ship a copy. -->
         <PackageReference Include="Asp.Versioning.Mvc" Version="10.0.0" ExcludeAssets="runtime" />
-        <PackageReference Include="Shoko.Abstractions" Version="6.0.0-alpha.24" />
+        <PackageReference Include="Shoko.Abstractions" Version="6.0.0-alpha.71" />
+        <PackageReference Include="Shoko.QueueProcessor" Version="6.0.0-alpha.6" ExcludeAssets="runtime" />
     </ItemGroup>
     
     <ItemGroup>
