@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
-using Shoko.Abstractions.Metadata.Enums;
+using Shoko.Abstractions.Metadata;
 using Shoko.Abstractions.Metadata.Image;
 using Shoko.Abstractions.Metadata.Services;
+using Shoko.Abstractions.Utilities;
 
 namespace AniSync.Helpers
 {
@@ -26,22 +28,94 @@ namespace AniSync.Helpers
         /// Builds an image URL from a source and remote resource ID, deriving the same GUID Shoko
         /// would. Useful when only the remote identifier is known, e.g. an absolute provider URL.
         /// </summary>
-        public static string ForSourceAndResource(DataSource source, string resourceID)
+        public static string ForSourceAndResource(MetadataSource source, string resourceID)
             => $"/api/v3/Image/{IImageManager.GetIDForImageSourceAndResourceID(source, resourceID)}";
 
         /// <summary>
         /// Rewrites a stored image URL to the current scheme, or returns it unchanged when it is
-        /// already current or cannot be mapped. <paramref name="imageManager"/> is only consulted
-        /// for legacy integer IDs.
+        /// already current or cannot be mapped.
         /// </summary>
         public static string? Migrate(string? url, IImageManager imageManager)
+            => Migrate(url, imageManager, RetiredIDMap(imageManager));
+
+        /// <inheritdoc cref="Migrate(string?, IImageManager)"/>
+        /// <param name="retiredIDs">Shared across calls so the image table is only walked once.</param>
+        public static string? Migrate(string? url, IImageManager imageManager, Lazy<IReadOnlyDictionary<Guid, Guid>> retiredIDs)
         {
             if (string.IsNullOrWhiteSpace(url))
                 return url;
 
             return TryMigrateTmdbUrl(url, out var fromTmdb) ? fromTmdb
                 : TryMigrateLegacyRoute(url, imageManager, out var fromLegacy) ? fromLegacy
+                : TryMigrateRetiredID(url, imageManager, retiredIDs, out var fromRetired) ? fromRetired
                 : url;
+        }
+
+        /// <summary>
+        /// Maps every image's ID as hashed from the old <c>DataSource</c> enum spelling to its
+        /// current ID, mirroring Shoko's own image identity migration.
+        /// </summary>
+        public static Lazy<IReadOnlyDictionary<Guid, Guid>> RetiredIDMap(IImageManager imageManager)
+            => new(() =>
+            {
+                var map = new Dictionary<Guid, Guid>();
+                foreach (var image in imageManager.GetAllImages())
+                {
+                    if (OldSourceSpellings.TryGetValue(image.Source.Value, out var oldName))
+                        map.TryAdd(GetRetiredID(oldName, image.ResourceID), image.ID);
+                }
+                return map;
+            });
+
+        private static Guid GetRetiredID(string oldSourceName, string resourceID)
+            => UuidUtility.GetV5($"ImageSource={oldSourceName},ResourceID={resourceID}", IImageManager.ImageIdentifierNamespace);
+
+        private static readonly IReadOnlyDictionary<string, string> OldSourceSpellings = new Dictionary<string, string>
+        {
+            ["anidb"] = "AniDB",
+            ["tmdb"] = "TMDB",
+            ["tvdb"] = "TvDB",
+            ["anilist"] = "AniList",
+            ["animeshon"] = "Animeshon",
+            ["kitsu"] = "Kitsu",
+            ["mal"] = "MAL",
+            ["fanart-tv"] = "FanartTV",
+            ["imdb"] = "IMDB",
+            ["omdb"] = "OMDB",
+            ["trakt"] = "TraktTv",
+            ["tpdb"] = "TPDB",
+            ["mediux"] = "MediUX",
+            ["simkl"] = "SimKL",
+            ["plugin"] = "Plugin",
+            ["generated"] = "LocallyGenerated",
+            ["user"] = "User",
+            ["shoko"] = "Shoko",
+        };
+
+        /// <summary>Whether the URL is on the GUID route and Shoko can still serve that image.</summary>
+        public static bool Resolves(string? url, IImageManager imageManager)
+            => TryParseImageID(url, out var id) && imageManager.GetImageByID(id) is { IsAvailable: true };
+
+        private static bool TryParseImageID(string? url, out Guid id)
+        {
+            id = Guid.Empty;
+            const string prefix = "/api/v3/Image/";
+            return url is not null
+                && url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && Guid.TryParse(url[prefix.Length..], out id);
+        }
+
+        /// <summary>
+        /// Maps a GUID URL that no longer resolves onto the image whose retired ID it carries.
+        /// </summary>
+        private static bool TryMigrateRetiredID(string url, IImageManager imageManager, Lazy<IReadOnlyDictionary<Guid, Guid>> retiredIDs, out string? migrated)
+        {
+            migrated = null;
+            if (!TryParseImageID(url, out var id) || imageManager.GetImageByID(id) is not null || !retiredIDs.Value.TryGetValue(id, out var currentID))
+                return false;
+
+            migrated = $"/api/v3/Image/{currentID}";
+            return true;
         }
 
         /// <summary>
@@ -61,7 +135,7 @@ namespace AniSync.Helpers
             if (slash < 0 || slash == path.Length - 1)
                 return false;
 
-            migrated = ForSourceAndResource(DataSource.TMDB, SafeTransformResourceID(path[slash..]));
+            migrated = ForSourceAndResource(MetadataSource.TMDB, SafeTransformResourceID(path[slash..]));
             return true;
         }
 

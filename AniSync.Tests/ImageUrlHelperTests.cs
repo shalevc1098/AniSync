@@ -2,8 +2,9 @@ using System;
 using FluentAssertions;
 using Moq;
 using AniSync.Helpers;
-using Shoko.Abstractions.Metadata.Enums;
+using Shoko.Abstractions.Metadata;
 using Shoko.Abstractions.Metadata.Image;
+using Shoko.Abstractions.Metadata.Image.Options;
 using Shoko.Abstractions.Metadata.Services;
 using Xunit;
 
@@ -15,7 +16,8 @@ public class ImageUrlHelperTests
     // "mvm2fhcHaZG7wYhy6Uqh7vHHemd.jpg" is stored under this GUID. It pins our derivation to the
     // one Shoko actually performs, so a change on either side shows up here.
     private const string KnownResourceID = "mvm2fhcHaZG7wYhy6Uqh7vHHemd.jpg";
-    private const string KnownGuid = "1904db5f-a70f-532f-a796-14e33cea6ee2";
+    private const string KnownGuid = "fd416cf0-2457-528a-a46e-ed0e261b52bf";
+    private const string RetiredGuid = "1904db5f-a70f-532f-a796-14e33cea6ee2";
 
     private static IImageManager ImageManagerWith(int localID, Guid id)
     {
@@ -42,7 +44,7 @@ public class ImageUrlHelperTests
     [Fact]
     public void ForSourceAndResource_derives_the_guid_shoko_stores()
     {
-        ImageUrlHelper.ForSourceAndResource(DataSource.TMDB, KnownResourceID)
+        ImageUrlHelper.ForSourceAndResource(MetadataSource.TMDB, KnownResourceID)
             .Should().Be($"/api/v3/Image/{KnownGuid}");
     }
 
@@ -59,7 +61,7 @@ public class ImageUrlHelperTests
     public void Migrate_treats_tmdb_svgs_as_the_pngs_shoko_converts_them_to()
     {
         ImageUrlHelper.Migrate("https://image.tmdb.org/t/p/original/logo.svg", EmptyImageManager())
-            .Should().Be(ImageUrlHelper.ForSourceAndResource(DataSource.TMDB, "logo.png"));
+            .Should().Be(ImageUrlHelper.ForSourceAndResource(MetadataSource.TMDB, "logo.png"));
     }
 
     [Fact]
@@ -69,6 +71,43 @@ public class ImageUrlHelperTests
 
         ImageUrlHelper.Migrate("/api/v3/Image/TMDB/Backdrop/60402", ImageManagerWith(60402, id))
             .Should().Be($"/api/v3/Image/{id}");
+    }
+
+    [Fact]
+    public void Migrate_maps_a_guid_hashed_from_the_old_source_spelling()
+    {
+        var image = new Mock<IImage>();
+        image.Setup(i => i.ID).Returns(Guid.Parse(KnownGuid));
+        image.Setup(i => i.Source).Returns(MetadataSource.TMDB);
+        image.Setup(i => i.ResourceID).Returns(KnownResourceID);
+
+        var manager = new Mock<IImageManager>();
+        manager.Setup(m => m.GetAllImages(It.IsAny<ImageFilteringOptions?>())).Returns([image.Object]);
+
+        ImageUrlHelper.Migrate($"/api/v3/Image/{RetiredGuid}", manager.Object)
+            .Should().Be($"/api/v3/Image/{KnownGuid}");
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void Resolves_only_images_shoko_can_serve(bool isAvailable, bool expected)
+    {
+        var image = new Mock<IImage>();
+        image.Setup(i => i.IsAvailable).Returns(isAvailable);
+        var manager = new Mock<IImageManager>();
+        manager.Setup(m => m.GetImageByID(Guid.Parse(KnownGuid), It.IsAny<bool>())).Returns(image.Object);
+
+        ImageUrlHelper.Resolves($"/api/v3/Image/{KnownGuid}", manager.Object).Should().Be(expected);
+        ImageUrlHelper.Resolves("/api/v3/Image/TMDB/Backdrop/60402", manager.Object).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Migrate_leaves_an_unknown_guid_alone()
+    {
+        const string url = "/api/v3/Image/" + RetiredGuid;
+
+        ImageUrlHelper.Migrate(url, EmptyImageManager()).Should().Be(url);
     }
 
     [Fact]

@@ -13,8 +13,8 @@
     <ItemGroup>
         <!-- Provided by the Shoko host at runtime; do not ship a copy. -->
         <PackageReference Include="Asp.Versioning.Mvc" Version="10.0.0" ExcludeAssets="runtime" />
-        <PackageReference Include="Shoko.Abstractions" Version="6.0.0-alpha.71" />
-        <PackageReference Include="Shoko.QueueProcessor" Version="6.0.0-alpha.6" ExcludeAssets="runtime" />
+        <PackageReference Include="Shoko.Abstractions" Version="6.0.0-alpha.118" />
+        <PackageReference Include="Shoko.QueueProcessor" Version="6.0.0-alpha.15" ExcludeAssets="runtime" />
     </ItemGroup>
     
     <ItemGroup>

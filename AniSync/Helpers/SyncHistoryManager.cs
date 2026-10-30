@@ -58,23 +58,40 @@ namespace AniSync.Helpers
         /// Rewrites stored image URLs that use a retired Shoko image scheme onto the current
         /// GUID route, in one pass, the way Shoko's own database migration does: build the old to
         /// new mapping, apply it to every reference, then persist once. Safe to run on every
-        /// startup -- URLs already on the current scheme, and any that cannot be mapped, are left
-        /// alone. The file it replaces is kept alongside it.
+        /// startup -- URLs already on the current scheme are left alone, and any that still do not
+        /// resolve are looked up again through <paramref name="resolveImage"/>, or left alone when
+        /// that finds nothing. The file it replaces is kept alongside it.
         /// </summary>
-        public async Task MigrateImageUrlsAsync(IImageManager imageManager)
+        public async Task MigrateImageUrlsAsync(IImageManager imageManager, Func<HistoryEntry, Task<string?>> resolveImage)
         {
             await _fileLock.WaitAsync();
             try
             {
                 var migrated = new Dictionary<string, string?>();
+                var resolved = new Dictionary<(string, int?, int?), string?>();
+                var retiredIDs = ImageUrlHelper.RetiredIDMap(imageManager);
                 var rewritten = 0;
+                var reresolved = 0;
                 foreach (var entry in _userHistories.Values.SelectMany(user => user.History))
                 {
                     if (string.IsNullOrWhiteSpace(entry.AnimeImage))
                         continue;
 
                     if (!migrated.TryGetValue(entry.AnimeImage, out var replacement))
-                        migrated[entry.AnimeImage] = replacement = ImageUrlHelper.Migrate(entry.AnimeImage, imageManager);
+                        migrated[entry.AnimeImage] = replacement = ImageUrlHelper.Migrate(entry.AnimeImage, imageManager, retiredIDs);
+
+                    if (!ImageUrlHelper.Resolves(replacement, imageManager))
+                    {
+                        var key = (entry.Provider.Name, entry.AnimeId, entry.EpisodeNumber);
+                        if (!resolved.TryGetValue(key, out var found))
+                            resolved[key] = found = await resolveImage(entry);
+
+                        if (found is not null)
+                        {
+                            replacement = found;
+                            reresolved++;
+                        }
+                    }
 
                     if (replacement is null || replacement == entry.AnimeImage)
                         continue;
@@ -88,8 +105,8 @@ namespace AniSync.Helpers
 
                 var unmapped = migrated.Count(pair => pair.Value == pair.Key);
                 _logger.LogInformation(
-                    "Migrating {Count} history image URLs onto the current image route ({Mapped} of {Distinct} distinct URLs mapped)",
-                    rewritten, migrated.Count - unmapped, migrated.Count);
+                    "Migrating {Count} history image URLs onto the current image route ({Mapped} of {Distinct} distinct URLs mapped, {Reresolved} looked up again)",
+                    rewritten, migrated.Count - unmapped, migrated.Count, reresolved);
 
                 var backupPath = $"{_historyFilePath}.bak-preimageuid-{DateTime.Now:yyyyMMdd-HHmmss}";
                 if (File.Exists(_historyFilePath) && !File.Exists(backupPath))

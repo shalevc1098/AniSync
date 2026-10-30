@@ -9,6 +9,8 @@ using Moq;
 using AniSync.Helpers;
 using AniSync.Models;
 using AniSync.Models.Mal;
+using Shoko.Abstractions.Metadata.Image;
+using Shoko.Abstractions.Metadata.Services;
 using Xunit;
 
 namespace AniSync.Tests
@@ -495,5 +497,47 @@ namespace AniSync.Tests
             Assert.Equal(10, stats.TotalSyncs);
         }
 
+        private static Mock<IImageManager> ImageManagerResolving(Guid id)
+        {
+            var manager = new Mock<IImageManager>();
+            manager.Setup(m => m.GetImageByID(It.IsAny<Guid>(), It.IsAny<bool>())).Returns((IImage?)null);
+            var image = new Mock<IImage>();
+            image.Setup(i => i.IsAvailable).Returns(true);
+            manager.Setup(m => m.GetImageByID(id, It.IsAny<bool>())).Returns(image.Object);
+            return manager;
+        }
+
+        [Fact]
+        public async Task MigrateImageUrlsAsync_looks_up_images_that_no_longer_resolve()
+        {
+            var current = Guid.NewGuid();
+            foreach (var _ in Enumerable.Range(0, 2))
+                await _syncHistoryManager.AddEntryAsync("testuser", new HistoryEntry { AnimeId = 1, EpisodeNumber = 3, AnimeImage = $"/api/v3/Image/{Guid.NewGuid()}" });
+
+            var lookups = 0;
+            await _syncHistoryManager.MigrateImageUrlsAsync(ImageManagerResolving(current).Object, _ =>
+            {
+                lookups++;
+                return Task.FromResult<string?>($"/api/v3/Image/{current}");
+            });
+
+            var history = await _syncHistoryManager.GetUserHistoryAsync("testuser");
+            history.Should().OnlyContain(entry => entry.AnimeImage == $"/api/v3/Image/{current}");
+            lookups.Should().Be(1);
+        }
+
+        [Fact]
+        public async Task MigrateImageUrlsAsync_leaves_resolving_and_unfound_images_alone()
+        {
+            var current = Guid.NewGuid();
+            var gone = $"/api/v3/Image/{Guid.NewGuid()}";
+            await _syncHistoryManager.AddEntryAsync("testuser", new HistoryEntry { AnimeId = 1, AnimeImage = $"/api/v3/Image/{current}" });
+            await _syncHistoryManager.AddEntryAsync("testuser", new HistoryEntry { AnimeId = 2, AnimeImage = gone });
+
+            await _syncHistoryManager.MigrateImageUrlsAsync(ImageManagerResolving(current).Object, _ => Task.FromResult<string?>(null));
+
+            var history = await _syncHistoryManager.GetUserHistoryAsync("testuser");
+            history.Select(entry => entry.AnimeImage).Should().BeEquivalentTo($"/api/v3/Image/{current}", gone);
+        }
     }
 }

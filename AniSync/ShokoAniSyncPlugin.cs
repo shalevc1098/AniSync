@@ -735,7 +735,7 @@ namespace AniSync
             // Rewriting stored image URLs reads the image repositories, which are not up yet while
             // hosted services are starting, so wait for the server to report itself ready.
             if (_systemService.IsStarted)
-                await SyncHistory.MigrateImageUrlsAsync(_imageManager);
+                await SyncHistory.MigrateImageUrlsAsync(_imageManager, ResolveHistoryImageAsync);
             else
                 _systemService.Started += OnServerStartedAsync;
 
@@ -866,10 +866,51 @@ namespace AniSync
             return offlineDbIds;
         }
 
+        /// <summary>
+        /// Looks up the thumbnail a history entry would get if it were synced now, going from the
+        /// provider's anime ID back to the Shoko series through the offline database.
+        /// </summary>
+        private async Task<string?> ResolveHistoryImageAsync(HistoryEntry entry)
+        {
+            if (entry.AnimeId is not { } animeId || entry.EpisodeNumber is not { } episodeNumber
+                || !Enum.TryParse<ApiName>(entry.Provider.Name, ignoreCase: true, out var provider))
+                return null;
+
+            try
+            {
+                var source = AnimeOfflineDatabaseHelpers.MapFromApiName(provider);
+                var offlineKey = $"offlinedb_{source}_{animeId}";
+                if (!_memoryCache.TryGetValue(offlineKey, out AnimeOfflineDatabaseHelpers.OfflineDatabaseResponse? offlineDbIds))
+                {
+                    offlineDbIds = await AnimeOfflineDatabaseHelpers.GetProviderIdsFromMetadataProvider(
+                        _httpClientFactory.CreateClient(), animeId, source);
+                    _memoryCache.Set(offlineKey, offlineDbIds, TimeSpan.FromHours(1));
+                }
+
+                if (offlineDbIds?.AniDb is not { } anidbId)
+                    return null;
+
+                var series = _metadataService.GetShokoSeriesByAnidbID(anidbId);
+                var episode = series?.Episodes?.FirstOrDefault(candidate => candidate.EpisodeNumber == episodeNumber);
+                var thumbnail = GetEpisodeThumbnailUrl(episode, null);
+                if (ImageUrlHelper.Resolves(thumbnail, _imageManager))
+                    return thumbnail;
+
+                var poster = ((ISeries?)series ?? _metadataService.GetSeries(MetadataSource.AniDB, anidbId))?
+                    .GetImages(new() { ImageType = ImageEntityType.Primary, IsAvailable = true })?.FirstOrDefault();
+                return poster == null ? null : ImageUrlHelper.ForImage(poster);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not look up a history image for {Title} episode {Episode}", entry.AnimeTitle, episodeNumber);
+                return null;
+            }
+        }
+
         private async void OnServerStartedAsync(object? sender, EventArgs e)
         {
             _systemService.Started -= OnServerStartedAsync;
-            await SyncHistory.MigrateImageUrlsAsync(_imageManager);
+            await SyncHistory.MigrateImageUrlsAsync(_imageManager, ResolveHistoryImageAsync);
         }
 
         Task IHostedService.StopAsync(CancellationToken cancellationToken)
